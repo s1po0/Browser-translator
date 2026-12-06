@@ -42,21 +42,4 @@ jobs:
             || gh release create "$TAG" dist/AI-UltraCam.apk \
                  --target "$GITHUB_REF_NAME" \
                  --title "AI UltraCam — APK (نوێترین)" \
-                 --notes "📸 **AI UltraCam** — کامێرای زیرەک بە AI (ئیلهامگیراو لە vivo X300 Ultra)
-
-## 📥 داگرتن
-فایلی **AI-UltraCam.apk** لە خوارەوە (Assets) دابگرە و لە مۆبایل دایبمەزرێنە.
-
-## 📱 دامەزراندن
-1. فایلەکە بکەرەوە لە مۆبایل
-2. ڕێگە بدە بە «Install unknown apps»
-3. مۆڵەتی کامێرا بدە
-4. بەکاری بێنە! 🎉
-
-## ✨ تایبەتمەندییەکان
-- 5 دۆخی کامێرا: وێنە / پۆرترەیت / شەو / HDR / پرۆ
-- پڕۆسێسی AI — بێ ئینتەرنێت
-- پاشەکەوتکردن ڕاستەوخۆ لە گەلەری ئەندرۆید (Pictures/AI UltraCam)
-
-- minSdk 24 (Android 7.0+) — targetSdk 34
-- ئەم ڕیلیزە خۆکارانە نوێ دەکرێتەوە لەگەڵ هەر بیلدێکی نوێ."
+                 --notes-file android/release-notes.md
