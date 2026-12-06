@@ -77,10 +77,12 @@ function hideProc() { els.processing.hidden = true; }
 
 /* ---------- AI worker pool ---------- */
 const WorkerProc = (() => {
-  let worker = null, seq = 0;
+  let worker = null, tried = false, seq = 0;
   const pending = new Map();
   function ensure() {
-    if (!worker) {
+    if (tried) return worker;
+    tried = true;
+    try {
       worker = new Worker('worker.js');
       worker.onmessage = (e) => {
         const d = e.data || {};
@@ -90,15 +92,18 @@ const WorkerProc = (() => {
         if (d.error) p.reject(new Error(d.error));
         else p.resolve(new ImageData(new Uint8ClampedArray(d.buf), d.w, d.h));
       };
-      worker.onerror = (e) => {
+      worker.onerror = () => {
         pending.forEach((p) => p.reject(new Error('worker_failed')));
         pending.clear();
       };
+    } catch (e) {
+      worker = null; // file:// / APK WebView: workers unavailable → main-thread fallback
     }
     return worker;
   }
   function enhance(imageData, opts) {
     const w = ensure();
+    if (!w) return enhanceInline(imageData, opts);
     const id = ++seq;
     const buf = imageData.data.buffer.slice(0);
     return new Promise((resolve, reject) => {
@@ -108,6 +113,20 @@ const WorkerProc = (() => {
   }
   return { enhance };
 })();
+
+/* Main-thread fallback — used when Web Workers are unavailable (Android WebView file://) */
+function enhanceInline(imageData, opts) {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
+      try {
+        const fn = typeof enhance === 'function' ? enhance : null; /* worker.js loaded as classic script */
+        if (!fn) throw new Error('engine_missing');
+        const out = fn(imageData.data, imageData.width, imageData.height, opts);
+        resolve(new ImageData(out, imageData.width, imageData.height));
+      } catch (e) { reject(e); }
+    }, 60);
+  });
+}
 
 function runEnhance(imageData, preset) {
   return WorkerProc.enhance(imageData, Object.assign({}, preset, { strength: S.strength }));
@@ -599,6 +618,7 @@ async function saveReview() {
     };
     try { rec.thumb = await makeThumb(reviewBlob); } catch (e) { rec.thumb = reviewBlob; }
     await idbAdd(rec);
+    if (window.AndroidCamera) await saveToDeviceGallery(reviewBlob);
     reviewBlob = null;
     hideReview();
     await refreshGalleryMeta();
@@ -618,6 +638,32 @@ function downloadBlob(blob, name) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ---------- Android native bridge (APK) ---------- */
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error('read_failed'));
+    r.readAsDataURL(blob);
+  });
+}
+
+/* Saves to the device gallery via the APK JS bridge. Returns false if no bridge (plain browser). */
+async function saveToDeviceGallery(blob) {
+  const bridge = window.AndroidCamera;
+  if (!bridge || typeof bridge.save !== 'function') return false;
+  try {
+    const dataUrl = await blobToBase64(blob);
+    const b64 = String(dataUrl).split(',')[1] || '';
+    const res = bridge.save(b64);
+    if (res === 'ok') toast('پاشەکەوت کرا لە گەلەری ئەندرۆید ✓ (Pictures/AI UltraCam)', 3200);
+    else toast('پاشەکەوتکردنی ڕەسەن سەرکەوتوو نەبوو: ' + res);
+  } catch (e) {
+    toast('کێشە لە پاشەکەوتکردنی ڕەسەن');
+  }
+  return true;
 }
 
 function fileNameFor(ts) {
@@ -911,13 +957,21 @@ function wire() {
   /* review */
   els.btnRetake.onclick = () => { reviewBlob = null; hideReview(); };
   els.btnSave.onclick = saveReview;
-  els.btnDlNow.onclick = () => { if (reviewBlob) downloadBlob(reviewBlob, fileNameFor(Date.now())); };
+  els.btnDlNow.onclick = async () => {
+    if (reviewBlob) {
+      if (!(await saveToDeviceGallery(reviewBlob))) downloadBlob(reviewBlob, fileNameFor(Date.now()));
+    }
+  };
 
   /* gallery / viewer */
   els.btnThumb.onclick = openGallery;
   els.btnGalleryClose.onclick = closeGallery;
   els.btnViewerClose.onclick = closeViewer;
-  els.btnDownload.onclick = () => { if (viewerRec) downloadBlob(viewerRec.blob, fileNameFor(viewerRec.ts)); };
+  els.btnDownload.onclick = async () => {
+    if (viewerRec) {
+      if (!(await saveToDeviceGallery(viewerRec.blob))) downloadBlob(viewerRec.blob, fileNameFor(viewerRec.ts));
+    }
+  };
   els.btnDelete.onclick = async () => {
     if (!viewerRec) return;
     await idbDel(viewerRec.id);
