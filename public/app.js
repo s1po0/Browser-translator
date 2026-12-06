@@ -1021,6 +1021,12 @@ function init() {
   syncSettingsUI();
   setMode('photo');
   refreshGalleryMeta();
+  try {
+    if (window.self !== window.top) {
+      const h = document.querySelector('.hint');
+      if (h) h.innerHTML += '<br/>⚠️ ئەگەر کامێرا لەم پرێڤیوە کار نەکات، پەڕەکە لە تابەکی نوێ بکەرەوە (کامێرا لە iframe هەندێک جار ڕێگە نادات)';
+    }
+  } catch (e) {}
   if ('serviceWorker' in navigator && (location.protocol === 'https:')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

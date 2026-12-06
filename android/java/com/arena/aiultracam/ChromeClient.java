@@ -1,25 +1,55 @@
 package com.arena.aiultracam;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Grants WebView permission requests (camera…) — but only grants VIDEO_CAPTURE
+ * once the app itself actually holds the CAMERA runtime permission; otherwise
+ * WebView's grant silently fails and getUserMedia errors out.
+ */
 public class ChromeClient extends WebChromeClient {
     private final MainActivity activity;
     private ValueCallback<Uri[]> fileCallback;
+    private PermissionRequest pendingCamera;
 
     ChromeClient(MainActivity activity) {
         this.activity = activity;
     }
 
-    /** Grant every WebView permission request (camera, mic…) — the app itself holds CAMERA. */
     @Override
-    public void onPermissionRequest(PermissionRequest request) {
+    public void onPermissionRequest(final PermissionRequest request) {
+        List<String> res = Arrays.asList(request.getResources());
+        boolean wantsCamera = res.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE);
+        boolean cameraGranted = activity.checkSelfPermission(Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED;
+
+        if (wantsCamera && !cameraGranted) {
+            pendingCamera = request;
+            activity.requestPermissions(new String[]{Manifest.permission.CAMERA},
+                    MainActivity.REQ_CAMERA);
+            return;
+        }
         request.grant(request.getResources());
+    }
+
+    /** Called from MainActivity.onRequestPermissionsResult. */
+    void onCameraPermissionResult(boolean granted) {
+        PermissionRequest r = pendingCamera;
+        pendingCamera = null;
+        if (r == null) return;
+        if (granted) r.grant(r.getResources());
+        else r.deny();
     }
 
     /** <input type="file"> support so "enhance existing photo" works inside the APK. */
