@@ -1,0 +1,974 @@
+/* ============================================================
+   AI UltraCam — main app
+   Camera (getUserMedia) + modes (photo / portrait / night / HDR / pro)
+   + AI enhancement worker + gallery (IndexedDB) + wireless share (QR)
+   ============================================================ */
+'use strict';
+
+/* ---------- tiny helpers ---------- */
+const $ = (s) => document.querySelector(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('xucam.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('xucam.' + k, JSON.stringify(v)); } catch (e) {} },
+};
+
+const els = {
+  splash: $('#splash'), camError: $('#cam-error'),
+  btnStart: $('#btn-start'), btnPick: $('#btn-pick'), fileInput: $('#file-input'),
+  camera: $('#camera'), video: $('#video'), viewfinder: $('#viewfinder'),
+  gridOverlay: $('#grid-overlay'), focusRing: $('#focus-ring'), countdown: $('#countdown'),
+  zoomChip: $('#zoom-chip'), resChip: $('#res-chip'), modeBadge: $('#mode-badge'),
+  btnFlash: $('#btn-flash'), btnGrid: $('#btn-grid'), btnTimer: $('#btn-timer'), timerLabel: $('#timer-label'),
+  btnSettingsTop: $('#btn-settings'),
+  zoomRow: $('#zoom-row'), proPanel: $('#pro-panel'), proNote: $('#pro-note'),
+  modes: $('#modes'), shutterRow: $('#shutter-row'),
+  btnThumb: $('#btn-thumb'), thumbImg: $('#thumb-img'), thumbPh: $('#thumb-ph'), galleryCount: $('#gallery-count'),
+  btnShutter: $('#btn-shutter'), btnSwitch: $('#btn-switch'),
+  processing: $('#processing'), procText: $('#proc-text'), procFill: $('#proc-fill'),
+  review: $('#review'), reviewImg: $('#review-img'),
+  btnRetake: $('#btn-retake'), btnSave: $('#btn-save'), btnDlNow: $('#btn-dl-now'),
+  gallery: $('#gallery'), galleryGrid: $('#gallery-grid'), galleryEmpty: $('#gallery-empty'),
+  btnGalleryClose: $('#btn-gallery-close'),
+  viewer: $('#viewer'), viewerImg: $('#viewer-img'), btnViewerClose: $('#btn-viewer-close'),
+  btnShare: $('#btn-share'), btnDownload: $('#btn-download'), btnDelete: $('#btn-delete'),
+  share: $('#share'), shareQr: $('#share-qr'), shareUrl: $('#share-url'), btnCopy: $('#btn-copy'), btnShareClose: $('#btn-share-close'),
+  settings: $('#settings'), btnSettingsClose: $('#btn-settings-close'),
+  setStrength: $('#set-strength'), strengthVal: $('#strength-val'),
+  setAspect: $('#set-aspect'), setTimer: $('#set-timer'), setGrid: $('#set-grid'), setMirror: $('#set-mirror'),
+  toast: $('#toast'),
+};
+
+const S = {
+  stream: null, track: null, caps: {},
+  facing: store.get('facing', 'environment'),
+  mode: 'photo',
+  zoomM: 1,
+  timer: store.get('timer', 0),
+  grid: store.get('grid', false),
+  aspect: store.get('aspect', 'full'),
+  mirrorFront: store.get('mirrorFront', true),
+  strength: store.get('strength', 1),
+  torch: false,
+  capturing: false,
+};
+
+/* AI presets (0..1 per stage, scaled by strength) */
+const PRESETS = {
+  photo:    { denoise: .25, wb: .7, tone: .45, vibrance: .4,  clarity: .35, sharpen: .55, skin: 0   },
+  portrait: { denoise: .3,  wb: .7, tone: .4,  vibrance: .35, clarity: .2,  sharpen: .45, skin: .55 },
+  night:    { denoise: .55, wb: .8, tone: .75, vibrance: .45, clarity: .3,  sharpen: .4,  skin: 0   },
+  hdr:      { denoise: .3,  wb: .7, tone: .55, vibrance: .45, clarity: .45, sharpen: .55, skin: 0   },
+  pick:     { denoise: .3,  wb: .8, tone: .5,  vibrance: .4,  clarity: .35, sharpen: .55, skin: 0   },
+};
+
+let toastTimer = 0;
+function toast(msg, ms) {
+  els.toast.textContent = msg;
+  els.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { els.toast.hidden = true; }, ms || 2200);
+}
+
+function showProc(text) { els.procText.textContent = text || 'پرۆسێسی AI…'; els.procFill.style.width = '0%'; els.processing.hidden = false; }
+function setProcText(t) { els.procText.textContent = t; }
+function procProg(p) { els.procFill.style.width = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%'; }
+function hideProc() { els.processing.hidden = true; }
+
+/* ---------- AI worker pool ---------- */
+const WorkerProc = (() => {
+  let worker = null, seq = 0;
+  const pending = new Map();
+  function ensure() {
+    if (!worker) {
+      worker = new Worker('worker.js');
+      worker.onmessage = (e) => {
+        const d = e.data || {};
+        const p = pending.get(d.id);
+        if (!p) return;
+        pending.delete(d.id);
+        if (d.error) p.reject(new Error(d.error));
+        else p.resolve(new ImageData(new Uint8ClampedArray(d.buf), d.w, d.h));
+      };
+      worker.onerror = (e) => {
+        pending.forEach((p) => p.reject(new Error('worker_failed')));
+        pending.clear();
+      };
+    }
+    return worker;
+  }
+  function enhance(imageData, opts) {
+    const w = ensure();
+    const id = ++seq;
+    const buf = imageData.data.buffer.slice(0);
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      w.postMessage({ cmd: 'enhance', id, buf, w: imageData.width, h: imageData.height, opts }, [buf]);
+    });
+  }
+  return { enhance };
+})();
+
+function runEnhance(imageData, preset) {
+  return WorkerProc.enhance(imageData, Object.assign({}, preset, { strength: S.strength }));
+}
+
+/* ---------- camera control ---------- */
+function stopCamera() {
+  if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; }
+  S.track = null; S.caps = {}; S.torch = false;
+  els.video.srcObject = null;
+}
+
+function showCamError(err) {
+  const name = err && err.name || '';
+  let msg;
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    msg = 'مۆڵەتی کامێرا ڕەتکرایەوە. تکایە لە ڕێکخستنی وێبگەڕەکەت مۆڵەتی کامێرا بدە بەم ماڵپەڕە، یان لە تابەکی نوێ بیکەرەوە.';
+  } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    msg = 'هیچ کامێرایەک نەدۆزرایەوە لەسەر ئەم ئامێرە.';
+  } else if (name === 'NotReadableError') {
+    msg = 'کامێرا لەلایەن بەرنامەیەکی ترەوە بەکارهاتووە.';
+  } else {
+    msg = 'کامێرا نەکرایەوە: ' + (err && err.message ? err.message : name || 'هەڵەیەکی نەزانراو');
+  }
+  els.camError.innerHTML = '';
+  const p = document.createElement('div'); p.textContent = msg; els.camError.appendChild(p);
+  const b = document.createElement('button');
+  b.textContent = 'کردنەوە لە تابەکی نوێ';
+  b.onclick = () => window.open(location.href, '_blank');
+  els.camError.appendChild(b);
+  els.camError.hidden = false;
+}
+
+async function startCamera() {
+  stopCamera();
+  els.camError.hidden = true;
+  const constraints = {
+    audio: false,
+    video: {
+      facingMode: S.facing,
+      width: { ideal: 3840 },
+      height: { ideal: 2160 },
+      frameRate: { ideal: 30 },
+    },
+  };
+  let stream = null, err = null;
+  try { stream = await navigator.mediaDevices.getUserMedia(constraints); }
+  catch (e1) {
+    err = e1;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true }); }
+    catch (e2) { err = e2; stream = null; }
+  }
+  if (!stream) { showCamError(err); return false; }
+
+  S.stream = stream;
+  els.video.srcObject = stream;
+  try { await els.video.play(); } catch (e) {}
+  S.track = stream.getVideoTracks()[0];
+  try { S.caps = (S.track && S.track.getCapabilities && S.track.getCapabilities()) || {}; }
+  catch (e) { S.caps = {}; }
+
+  els.splash.hidden = true;
+  els.camera.hidden = false;
+  els.btnFlash.hidden = !(S.caps && S.caps.torch);
+  S.zoomM = 1;
+  applyZoom();
+  setupProPanel();
+  els.video.onloadedmetadata = () => {
+    els.resChip.textContent = els.video.videoWidth + '×' + els.video.videoHeight;
+  };
+  return true;
+}
+
+async function switchCamera() {
+  S.facing = S.facing === 'environment' ? 'user' : 'environment';
+  store.set('facing', S.facing);
+  toast(S.facing === 'user' ? 'کامێرای پێشەوە' : 'کامێرای پاشەوە');
+  const ok = await startCamera();
+  if (!ok) { S.facing = S.facing === 'user' ? 'environment' : 'user'; store.set('facing', S.facing); }
+}
+
+/* ---------- zoom ---------- */
+function hwZoomValue(m) {
+  const zc = S.caps && S.caps.zoom;
+  if (!zc) return null;
+  const min = zc.min != null ? zc.min : 1;
+  const max = zc.max != null ? zc.max : min;
+  const t = Math.min(1, Math.max(0, (m - 1) / 3));
+  return Math.min(max, min + (max - min) * t);
+}
+function applyZoom() {
+  const hw = hwZoomValue(S.zoomM);
+  const dz = hw != null ? 1 : S.zoomM;
+  const mir = (S.facing === 'user' && S.mirrorFront) ? -1 : 1;
+  els.video.style.transform = 'scaleX(' + (dz * mir).toFixed(3) + ') scaleY(' + dz.toFixed(3) + ')';
+  document.querySelectorAll('.zpill').forEach((p) => {
+    const z = Number(p.dataset.z);
+    p.classList.toggle('active', Math.abs(z - S.zoomM) < 0.3);
+  });
+}
+async function applyHWZoom() {
+  const hw = hwZoomValue(S.zoomM);
+  if (hw != null && S.track) {
+    try { await S.track.applyConstraints({ advanced: [{ zoom: hw }] }); } catch (e) {}
+  }
+}
+
+/* pinch-to-zoom on viewfinder */
+let pinch = null, pinchRAF = 0;
+function touchDist(e) {
+  const a = e.touches[0], b = e.touches[1];
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+els.viewfinder.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 2) { pinch = { d: touchDist(e), z: S.zoomM }; showZoomChip(); }
+}, { passive: true });
+els.viewfinder.addEventListener('touchmove', (e) => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const ratio = touchDist(e) / Math.max(1, pinch.d);
+  S.zoomM = Math.min(4, Math.max(1, pinch.z * ratio));
+  applyZoom();
+  showZoomChip();
+}, { passive: false });
+els.viewfinder.addEventListener('touchend', (e) => {
+  if (pinch && e.touches.length < 2) { pinch = null; applyHWZoom(); hideZoomChipSoon(); }
+}, { passive: true });
+
+let zoomChipTimer = 0;
+function showZoomChip() {
+  els.zoomChip.textContent = S.zoomM.toFixed(1) + '×';
+  els.zoomChip.hidden = false;
+  clearTimeout(zoomChipTimer);
+}
+function hideZoomChipSoon() { zoomChipTimer = setTimeout(() => { els.zoomChip.hidden = true; }, 900); }
+
+/* tap to focus */
+els.viewfinder.addEventListener('pointerdown', (e) => {
+  if (S.capturing || pinch) return;
+  const r = els.viewfinder.getBoundingClientRect();
+  const ring = els.focusRing;
+  ring.style.left = (e.clientX - r.left) + 'px';
+  ring.style.top = (e.clientY - r.top) + 'px';
+  ring.hidden = false;
+  ring.style.animation = 'none';
+  void ring.offsetWidth;
+  ring.style.animation = '';
+  setTimeout(() => { ring.hidden = true; }, 750);
+  if (S.caps && S.caps.pointsOfInterest && S.track) {
+    const nx = (e.clientX - r.left) / r.width;
+    const ny = (e.clientY - r.top) / r.height;
+    S.track.applyConstraints({ advanced: [{ pointsOfInterest: [{ x: nx, y: ny }] }] }).catch(() => {});
+  }
+});
+
+/* ---------- pro panel ---------- */
+function setupProPanel() {
+  const caps = S.caps || {};
+  let any = false;
+  const wire = (rowId, rangeId, valId, cap, fmt, key) => {
+    const row = document.getElementById(rowId);
+    if (!cap || typeof cap.min !== 'number') { row.hidden = true; return; }
+    row.hidden = false; any = true;
+    const range = document.getElementById(rangeId);
+    const val = document.getElementById(valId);
+    range.min = cap.min;
+    range.max = cap.max;
+    range.step = cap.step || ((cap.max - cap.min) / 100);
+    let current = null;
+    try { current = S.track.getSettings()[key]; } catch (e) {}
+    range.value = current != null ? current : (cap.min + cap.max) / 2;
+    val.textContent = fmt(range.value);
+    range.oninput = () => {
+      val.textContent = fmt(range.value);
+      if (S.track) S.track.applyConstraints({ advanced: [{ [key]: Number(range.value) }] }).catch(() => {});
+    };
+  };
+  wire('pro-ev', 'ev-range', 'ev-val', caps.exposureCompensation, (v) => Number(v).toFixed(1), 'exposureCompensation');
+  wire('pro-iso', 'iso-range', 'iso-val', caps.iso, (v) => String(Math.round(v)), 'iso');
+  wire('pro-wb', 'wb-range', 'wb-val', caps.colorTemperature, (v) => Math.round(v) + 'K', 'colorTemperature');
+  wire('pro-focus', 'focus-range', 'focus-val', caps.focusDistance, (v) => Number(v).toFixed(2), 'focusDistance');
+  els.proNote.hidden = !(!any);
+}
+
+/* ---------- frame grabbing ---------- */
+function cropRect(vw, vh) {
+  const asp = S.aspect;
+  let target;
+  if (asp === '1:1') target = 1;
+  else if (asp === '16:9') target = 16 / 9;
+  else if (asp === '4:3') target = 4 / 3;
+  else target = vw / vh;
+  let cw = vw, ch = vh;
+  if (vw / vh > target) cw = Math.round(vh * target); else ch = Math.round(vw / target);
+  const hw = hwZoomValue(S.zoomM);
+  const dz = hw != null ? 1 : S.zoomM;
+  cw = Math.max(16, Math.round(cw / dz));
+  ch = Math.max(16, Math.round(ch / dz));
+  return { x: Math.round((vw - cw) / 2), y: Math.round((vh - ch) / 2), w: cw, h: ch };
+}
+
+function captureScale(maxMP) {
+  const vw = els.video.videoWidth, vh = els.video.videoHeight;
+  if (!vw || !vh) return 1;
+  const r = cropRect(vw, vh);
+  return Math.min(1, Math.sqrt((maxMP * 1e6) / (r.w * r.h)));
+}
+
+function grabFrame(scale) {
+  const vw = els.video.videoWidth, vh = els.video.videoHeight;
+  if (!vw || !vh) return null;
+  const rect = cropRect(vw, vh);
+  const cw = Math.max(2, Math.round(rect.w * scale));
+  const ch = Math.max(2, Math.round(rect.h * scale));
+  const c = document.createElement('canvas');
+  c.width = cw; c.height = ch;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  const mirror = S.facing === 'user' && S.mirrorFront;
+  const sx = mirror ? vw - rect.x - rect.w : rect.x;
+  if (mirror) { ctx.translate(cw, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(els.video, sx, rect.y, rect.w, rect.h, 0, 0, cw, ch);
+  return c;
+}
+
+function nextFrame() {
+  return new Promise((res) => {
+    if (els.video.requestVideoFrameCallback) els.video.requestVideoFrameCallback(() => res());
+    else setTimeout(res, 45);
+  });
+}
+
+async function grabStack(n, scale, intervalMs, onProg) {
+  const frames = [];
+  for (let i = 0; i < n; i++) {
+    if (i > 0) { await nextFrame(); await sleep(intervalMs); }
+    const c = grabFrame(scale);
+    if (c) frames.push(c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height));
+    if (onProg) onProg((i + 1) / n);
+  }
+  return frames;
+}
+
+function stackAverage(frames) {
+  const f0 = frames[0];
+  const w = f0.width, h = f0.height, n = frames.length;
+  const acc = new Float64Array(w * h * 3);
+  for (const f of frames) {
+    const d = f.data;
+    for (let j = 0, o = 0; o < acc.length; j += 4, o += 3) {
+      acc[o] += d[j]; acc[o + 1] += d[j + 1]; acc[o + 2] += d[j + 2];
+    }
+  }
+  const out = new ImageData(w, h);
+  const od = out.data;
+  for (let j = 0, o = 0; o < acc.length; j += 4, o += 3) {
+    od[j] = acc[o] / n; od[j + 1] = acc[o + 1] / n; od[j + 2] = acc[o + 2] / n; od[j + 3] = 255;
+  }
+  return out;
+}
+
+function hdrFuse(frames) {
+  const w = frames[0].width, h = frames[0].height;
+  const acc = new Float64Array(w * h * 3);
+  const wsum = new Float64Array(w * h);
+  for (const f of frames) {
+    const d = f.data;
+    for (let i = 0, j = 0, o = 0; i < w * h; i++, j += 4, o += 3) {
+      const L = (0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]) / 255;
+      const t = (L - 0.5) / 0.26;
+      const wgt = Math.exp(-t * t) + 0.0001;
+      acc[o] += wgt * d[j]; acc[o + 1] += wgt * d[j + 1]; acc[o + 2] += wgt * d[j + 2];
+      wsum[i] += wgt;
+    }
+  }
+  const out = new ImageData(w, h);
+  const od = out.data;
+  for (let i = 0, j = 0, o = 0; i < w * h; i++, j += 4, o += 3) {
+    od[j] = acc[o] / wsum[i]; od[j + 1] = acc[o + 1] / wsum[i]; od[j + 2] = acc[o + 2] / wsum[i]; od[j + 3] = 255;
+  }
+  return out;
+}
+
+async function grabHDRFrames(scale) {
+  const ec = S.caps && S.caps.exposureCompensation;
+  if (!ec || typeof ec.min !== 'number' || !S.track) {
+    return grabStack(3, scale, 90);
+  }
+  let orig = null;
+  try { orig = S.track.getSettings().exposureCompensation; } catch (e) {}
+  const setEv = async (v) => {
+    try { await S.track.applyConstraints({ advanced: [{ exposureCompensation: v }] }); } catch (e) {}
+    await sleep(240);
+  };
+  const grab = () => {
+    const c = grabFrame(scale);
+    return c ? c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height) : null;
+  };
+  const lo = Math.max(ec.min, -2), hi = Math.min(ec.max, 2);
+  setProcText('HDR — وێنەی تاریک…'); await setEv(lo); const f1 = grab();
+  setProcText('HDR — وێنەی ئاسایی…'); await setEv(0); const f2 = grab();
+  setProcText('HDR — وێنەی ڕووناک…'); await setEv(hi); const f3 = grab();
+  await setEv(orig != null ? orig : 0);
+  return [f1, f2, f3].filter(Boolean);
+}
+
+/* ---------- portrait composite ---------- */
+function portraitComposite(src) {
+  const w = src.width, h = src.height;
+  const sharp = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h);
+  const b = document.createElement('canvas');
+  b.width = w; b.height = h;
+  const bctx = b.getContext('2d', { willReadFrequently: true });
+  let blurSupported = false;
+  try {
+    const blurPx = Math.max(8, Math.round(Math.min(w, h) / 55));
+    bctx.filter = 'blur(' + blurPx + 'px) saturate(1.05) brightness(0.97)';
+    blurSupported = typeof bctx.filter === 'string' && bctx.filter !== 'none';
+  } catch (e) { blurSupported = false; }
+  if (!blurSupported) return sharp;
+  bctx.drawImage(src, 0, 0);
+  let blurred;
+  try { blurred = bctx.getImageData(0, 0, w, h); } catch (e) { return sharp; }
+  const bd = blurred.data, sd = sharp.data;
+  const out = new ImageData(w, h);
+  const od = out.data;
+  const cx = w * 0.5, cy = h * 0.44, rx = w * 0.30, ry = h * 0.38;
+  for (let y = 0; y < h; y++) {
+    const ny = (y - cy) / ry;
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / rx;
+      const dist2 = nx * nx + ny * ny;
+      let m = dist2 <= 1 ? 1 : dist2 <= 2.25 ? 1 - (Math.sqrt(dist2) - 1) / 0.5 : 0;
+      const i4 = (y * w + x) * 4;
+      od[i4] = sd[i4] * m + bd[i4] * (1 - m);
+      od[i4 + 1] = sd[i4 + 1] * m + bd[i4 + 1] * (1 - m);
+      od[i4 + 2] = sd[i4 + 2] * m + bd[i4 + 2] * (1 - m);
+      od[i4 + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/* ---------- capture flows ---------- */
+function shutterFlash() {
+  els.btnShutter.classList.add('flash');
+  setTimeout(() => els.btnShutter.classList.remove('flash'), 260);
+}
+
+async function runTimer(sec) {
+  els.countdown.hidden = false;
+  for (let i = sec; i > 0; i--) {
+    els.countdown.textContent = i;
+    await sleep(1000);
+  }
+  els.countdown.hidden = true;
+}
+
+async function capturePhoto() {
+  const c = grabFrame(captureScale(6));
+  if (!c) throw new Error('چوارچێوە نەگرێنرا');
+  const img = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height);
+  showProc('سافکردنی وێنە بە AI…');
+  procProg(.35);
+  const out = await runEnhance(img, PRESETS.photo);
+  procProg(1);
+  return out;
+}
+
+async function captureNight() {
+  const scale = captureScale(2.2);
+  showProc('دۆخی شەو — وەرگرتنی چوارچێوەکان…');
+  const frames = await grabStack(8, scale, 100, (p) => procProg(p * 0.45));
+  if (!frames.length) throw new Error('چوارچێوە نەگرێنرا');
+  setProcText('یەکخستنی چوارچێوەکان…');
+  procProg(.5);
+  await sleep(30);
+  const avg = stackAverage(frames);
+  setProcText('AI: کەمکردنەوەی دەنگ و بەهێزکردنی ڕووناکی…');
+  const out = await runEnhance(avg, PRESETS.night);
+  procProg(1);
+  return out;
+}
+
+async function captureHDR() {
+  showProc('HDR — سێ وێنە بە ڕووناکی جیاواز…');
+  const scale = captureScale(4);
+  const frames = await grabHDRFrames(scale);
+  if (frames.length < 2) throw new Error('چوارچێوە پێویست نەبوو');
+  setProcText('HDR — یەکخستنی وێنەکان…');
+  procProg(.55);
+  await sleep(30);
+  const fused = hdrFuse(frames);
+  setProcText('پرۆسێسی AI…');
+  const out = await runEnhance(fused, PRESETS.hdr);
+  procProg(1);
+  return out;
+}
+
+async function capturePortrait() {
+  const c = grabFrame(captureScale(6));
+  if (!c) throw new Error('چوارچێوە نەگرێنرا');
+  showProc('پۆرترەیت — جیاکردنەوەی بابەت و بوکه…');
+  const img = portraitComposite(c);
+  procProg(.5);
+  setProcText('پرۆسێسی AI…');
+  const out = await runEnhance(img, PRESETS.portrait);
+  procProg(1);
+  return out;
+}
+
+async function capture() {
+  if (S.capturing || !S.stream) return;
+  if (!els.video.videoWidth) { toast('کامێرا ئامادە نییە — چەند چرکەیەک چاوەڕێ بکە'); return; }
+  S.capturing = true;
+  shutterFlash();
+  try {
+    if (S.timer > 0) await runTimer(S.timer);
+    let out;
+    if (S.mode === 'night') out = await captureNight();
+    else if (S.mode === 'hdr') out = await captureHDR();
+    else if (S.mode === 'portrait') out = await capturePortrait();
+    else out = await capturePhoto();
+    const blob = await imageDataToBlob(out, 0.92);
+    hideProc();
+    showReview(blob, S.mode);
+  } catch (err) {
+    console.error(err);
+    hideProc();
+    toast('کێشە لە وەرگرتنی وێنە: ' + (err && err.message ? err.message : ''));
+  } finally {
+    S.capturing = false;
+  }
+}
+
+function imageDataToBlob(img, q) {
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  c.getContext('2d').putImageData(img, 0, 0);
+  return new Promise((resolve, reject) => {
+    c.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob_failed'))), 'image/jpeg', q || 0.92);
+  });
+}
+
+/* ---------- review ---------- */
+let reviewBlob = null, reviewURL = null, reviewMode = 'photo';
+function showReview(blob, mode) {
+  reviewBlob = blob;
+  reviewMode = mode || 'photo';
+  if (reviewURL) URL.revokeObjectURL(reviewURL);
+  reviewURL = URL.createObjectURL(blob);
+  els.reviewImg.src = reviewURL;
+  els.review.hidden = false;
+}
+function hideReview() {
+  els.review.hidden = true;
+  if (reviewURL) { URL.revokeObjectURL(reviewURL); reviewURL = null; }
+}
+
+async function makeThumb(blob) {
+  let bmp;
+  try { bmp = await createImageBitmap(blob); }
+  catch (e) {
+    bmp = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = URL.createObjectURL(blob);
+    });
+  }
+  const scale = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bmp.width * scale));
+  c.height = Math.max(1, Math.round(bmp.height * scale));
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  return new Promise((resolve, reject) => {
+    c.toBlob((b) => (b ? resolve(b) : reject(new Error('thumb_failed'))), 'image/jpeg', 0.8);
+  });
+}
+
+async function saveReview() {
+  if (!reviewBlob) return;
+  try {
+    els.btnSave.disabled = true;
+    const rec = {
+      id: 'p' + Date.now() + Math.floor(Math.random() * 1e4),
+      ts: Date.now(),
+      blob: reviewBlob,
+      mode: reviewMode,
+    };
+    try { rec.thumb = await makeThumb(reviewBlob); } catch (e) { rec.thumb = reviewBlob; }
+    await idbAdd(rec);
+    reviewBlob = null;
+    hideReview();
+    await refreshGalleryMeta();
+    toast('پاشەکەوت کرا ✓');
+  } catch (e) {
+    toast('پاشەکەوتکردن سەرکەوتوو نەبوو: ' + e.message);
+  } finally {
+    els.btnSave.disabled = false;
+  }
+}
+
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function fileNameFor(ts) {
+  const d = new Date(ts || Date.now());
+  const p = (n) => String(n).padStart(2, '0');
+  return 'AI-UltraCam_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.jpg';
+}
+
+/* ---------- IndexedDB gallery ---------- */
+function idb() {
+  return new Promise((resolve, reject) => {
+    const rq = indexedDB.open('xucam-db', 1);
+    rq.onupgradeneeded = () => {
+      const db = rq.result;
+      if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' });
+    };
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+async function idbAdd(rec) {
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('photos', 'readwrite');
+    tx.objectStore('photos').put(rec);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function idbAll() {
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const rq = db.transaction('photos', 'readonly').objectStore('photos').getAll();
+    rq.onsuccess = () => resolve((rq.result || []).sort((a, b) => b.ts - a.ts));
+    rq.onerror = () => reject(rq.error);
+  });
+}
+async function idbDel(id) {
+  const db = await idb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('photos', 'readwrite');
+    tx.objectStore('photos').delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function refreshGalleryMeta() {
+  try {
+    const list = await idbAll();
+    if (list.length) {
+      els.thumbImg.src = '';
+      const url = URL.createObjectURL(list[0].thumb || list[0].blob);
+      els.thumbImg.src = url;
+      els.thumbImg.hidden = false;
+      els.thumbPh.hidden = true;
+    } else {
+      els.thumbImg.hidden = true;
+      els.thumbPh.hidden = false;
+    }
+    els.galleryCount.hidden = list.length === 0;
+    els.galleryCount.textContent = list.length > 99 ? '99+' : String(list.length);
+  } catch (e) {}
+}
+
+/* ---------- gallery modal ---------- */
+let galleryURLs = [];
+async function openGallery() {
+  els.gallery.hidden = false;
+  const list = await idbAll();
+  galleryURLs.forEach((u) => URL.revokeObjectURL(u));
+  galleryURLs = [];
+  els.galleryGrid.innerHTML = '';
+  els.galleryEmpty.hidden = list.length > 0;
+  for (const rec of list) {
+    const img = document.createElement('img');
+    const url = URL.createObjectURL(rec.thumb || rec.blob);
+    galleryURLs.push(url);
+    img.src = url;
+    img.alt = 'وێنە';
+    img.onclick = () => openViewer(rec);
+    els.galleryGrid.appendChild(img);
+  }
+}
+function closeGallery() {
+  els.gallery.hidden = true;
+  galleryURLs.forEach((u) => URL.revokeObjectURL(u));
+  galleryURLs = [];
+  els.galleryGrid.innerHTML = '';
+}
+
+/* ---------- viewer ---------- */
+let viewerRec = null, viewerURL = null;
+async function openViewer(rec) {
+  viewerRec = rec;
+  if (viewerURL) URL.revokeObjectURL(viewerURL);
+  viewerURL = URL.createObjectURL(rec.blob);
+  els.viewerImg.src = viewerURL;
+  els.gallery.hidden = true;
+  els.viewer.hidden = false;
+}
+function closeViewer() {
+  els.viewer.hidden = true;
+  if (viewerURL) { URL.revokeObjectURL(viewerURL); viewerURL = null; }
+  viewerRec = null;
+}
+
+/* ---------- wireless share (QR) ---------- */
+async function sharePhoto(rec) {
+  try {
+    showProc('ئامادەکردنی بەستەری بێ وایەر…');
+    const ext = rec.blob && rec.blob.type === 'image/png' ? 'png' : 'jpg';
+    const res = await fetch('/api/upload', { method: 'POST', headers: { 'x-ext': ext }, body: rec.blob });
+    if (!res.ok) throw new Error('بارکردن سەرکەوتوو نەبوو');
+    const data = await res.json();
+    if (!data || !data.id) throw new Error('وەڵامی نەدروست');
+    const url = location.origin + '/p/' + data.id;
+    hideProc();
+    let qr = null;
+    try {
+      if (typeof QRCode !== 'undefined' && QRCode.toDataURL) {
+        qr = await QRCode.toDataURL(url, { width: 460, margin: 2, color: { dark: '#0b1020', light: '#ffffff' } });
+      }
+    } catch (e) { qr = null; }
+    els.shareQr.parentElement.hidden = !qr;
+    if (qr) els.shareQr.src = qr;
+    els.shareUrl.textContent = url;
+    els.share.hidden = false;
+  } catch (e) {
+    hideProc();
+    toast('بڵاوکردنەوە سەرکەوتوو نەبوو: ' + e.message);
+  }
+}
+
+async function copyShareUrl() {
+  const url = els.shareUrl.textContent;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('لینک کۆپی کرا ✓');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); toast('لینک کۆپی کرا ✓'); }
+    catch (e2) { toast('نەتوانرا کۆپی بکرێت'); }
+    ta.remove();
+  }
+}
+
+/* ---------- file pick (enhance existing photo) ---------- */
+function loadImageEl(file) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('image_load_failed'));
+    im.src = URL.createObjectURL(file);
+  });
+}
+
+async function handlePickedFile(file) {
+  if (!file) return;
+  try {
+    showProc('خوێندنەوەی وێنە…');
+    let bmp;
+    try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+    catch (e) { bmp = await loadImageEl(file); }
+    const scale = Math.min(1, Math.sqrt(6e6 / (bmp.width * bmp.height)));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * scale));
+    c.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    setProcText('سافکردنی وێنە بە AI…');
+    procProg(.4);
+    const out = await runEnhance(img, PRESETS.pick);
+    procProg(1);
+    const blob = await imageDataToBlob(out, 0.92);
+    hideProc();
+    showReview(blob, 'pick');
+  } catch (e) {
+    hideProc();
+    toast('نەتوانرا وێنە بخوێنرێتەوە');
+  }
+}
+
+/* ---------- settings ---------- */
+function syncSettingsUI() {
+  els.setStrength.value = S.strength;
+  els.strengthVal.textContent = Math.round(S.strength * 100) + '%';
+  els.setAspect.value = S.aspect;
+  els.setTimer.value = String(S.timer);
+  els.setGrid.checked = S.grid;
+  els.setMirror.checked = S.mirrorFront;
+  els.gridOverlay.hidden = !S.grid;
+  els.btnGrid.classList.toggle('active', S.grid);
+  updateTimerUI();
+}
+function updateTimerUI() {
+  els.timerLabel.hidden = S.timer === 0;
+  els.timerLabel.textContent = String(S.timer);
+  els.btnTimer.classList.toggle('active', S.timer > 0);
+}
+
+/* ---------- mode switching ---------- */
+const MODE_HINTS = {
+  photo: '',
+  portrait: 'بابەتەکە لە ناوەڕاستی چوارچێوە ڕابگرە',
+  night: 'بۆ باشترین ئەنجام، ئامێر بە جێگیری ڕابگرە',
+  hdr: 'سێ وێنە بە ڕووناکی جیاواز یەکدەخرێن',
+  pro: 'دەستکاری دەستی: EV، ISO، ڕەنگ، فۆکەس',
+};
+const MODE_BADGE = { photo: 'AI', portrait: 'بوکه', night: 'NIGHT', hdr: 'HDR', pro: 'PRO' };
+
+function setMode(m) {
+  S.mode = m;
+  document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
+  els.modeBadge.textContent = MODE_BADGE[m] || 'AI';
+  els.proPanel.hidden = m !== 'pro';
+  if (MODE_HINTS[m]) toast(MODE_HINTS[m]);
+}
+
+/* ---------- event wiring ---------- */
+function wire() {
+  els.btnStart.onclick = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showCamError({ name: 'Unsupported', message: 'ئەم وێبگەڕە پشتگیری getUserMedia ناکات' });
+      return;
+    }
+    els.btnStart.disabled = true;
+    els.btnStart.textContent = 'چاوەڕێ بکە…';
+    const ok = await startCamera();
+    els.btnStart.disabled = false;
+    els.btnStart.textContent = 'دەستپێکردنی کامێرا';
+    if (ok) toast('کامێرا ئامادەیە ✨');
+  };
+
+  els.btnPick.onclick = () => els.fileInput.click();
+  els.fileInput.onchange = (e) => {
+    const f = e.target.files && e.target.files[0];
+    els.fileInput.value = '';
+    if (f) handlePickedFile(f);
+  };
+
+  els.btnShutter.onclick = capture;
+  els.btnSwitch.onclick = switchCamera;
+
+  document.querySelectorAll('.mode-btn').forEach((b) => {
+    b.onclick = () => setMode(b.dataset.mode);
+  });
+
+  document.querySelectorAll('.zpill').forEach((p) => {
+    p.onclick = () => {
+      S.zoomM = Number(p.dataset.z);
+      applyZoom();
+      applyHWZoom();
+      showZoomChip();
+      hideZoomChipSoon();
+    };
+  });
+
+  els.btnGrid.onclick = () => {
+    S.grid = !S.grid;
+    store.set('grid', S.grid);
+    els.gridOverlay.hidden = !S.grid;
+    els.btnGrid.classList.toggle('active', S.grid);
+    els.setGrid.checked = S.grid;
+  };
+
+  els.btnTimer.onclick = () => {
+    S.timer = S.timer === 0 ? 3 : S.timer === 3 ? 10 : 0;
+    store.set('timer', S.timer);
+    updateTimerUI();
+    els.setTimer.value = String(S.timer);
+    toast(S.timer === 0 ? 'کاتژمێر ناکوێ' : 'کاتژمێر: ' + S.timer + ' چرکە');
+  };
+
+  els.btnFlash.onclick = async () => {
+    if (!S.caps.torch || !S.track) { toast('فڵاش بەردەست نییە'); return; }
+    S.torch = !S.torch;
+    try {
+      await S.track.applyConstraints({ advanced: [{ torch: S.torch }] });
+      els.btnFlash.classList.toggle('active', S.torch);
+    } catch (e) {
+      S.torch = false;
+      toast('فڵاش بەردەست نییە');
+    }
+  };
+
+  /* review */
+  els.btnRetake.onclick = () => { reviewBlob = null; hideReview(); };
+  els.btnSave.onclick = saveReview;
+  els.btnDlNow.onclick = () => { if (reviewBlob) downloadBlob(reviewBlob, fileNameFor(Date.now())); };
+
+  /* gallery / viewer */
+  els.btnThumb.onclick = openGallery;
+  els.btnGalleryClose.onclick = closeGallery;
+  els.btnViewerClose.onclick = closeViewer;
+  els.btnDownload.onclick = () => { if (viewerRec) downloadBlob(viewerRec.blob, fileNameFor(viewerRec.ts)); };
+  els.btnDelete.onclick = async () => {
+    if (!viewerRec) return;
+    await idbDel(viewerRec.id);
+    closeViewer();
+    await refreshGalleryMeta();
+    toast('سڕایەوە');
+    openGallery();
+  };
+  els.btnShare.onclick = () => { if (viewerRec) sharePhoto(viewerRec); };
+
+  /* share */
+  els.btnShareClose.onclick = () => { els.share.hidden = true; };
+  els.btnCopy.onclick = copyShareUrl;
+
+  /* settings */
+  els.btnSettingsTop.onclick = () => { syncSettingsUI(); els.settings.hidden = false; };
+  els.btnSettingsClose.onclick = () => { els.settings.hidden = true; };
+  els.setStrength.oninput = () => {
+    S.strength = Number(els.setStrength.value);
+    els.strengthVal.textContent = Math.round(S.strength * 100) + '%';
+    store.set('strength', S.strength);
+  };
+  els.setAspect.onchange = () => { S.aspect = els.setAspect.value; store.set('aspect', S.aspect); };
+  els.setTimer.onchange = () => { S.timer = Number(els.setTimer.value); store.set('timer', S.timer); updateTimerUI(); };
+  els.setGrid.onchange = () => {
+    S.grid = els.setGrid.checked;
+    store.set('grid', S.grid);
+    els.gridOverlay.hidden = !S.grid;
+    els.btnGrid.classList.toggle('active', S.grid);
+  };
+  els.setMirror.onchange = () => { S.mirrorFront = els.setMirror.checked; store.set('mirrorFront', S.mirrorFront); applyZoom(); };
+
+  /* escape closes topmost modal */
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!els.share.hidden) els.share.hidden = true;
+    else if (!els.viewer.hidden) { closeViewer(); openGallery(); }
+    else if (!els.gallery.hidden) closeGallery();
+    else if (!els.settings.hidden) els.settings.hidden = true;
+    else if (!els.review.hidden) { reviewBlob = null; hideReview(); }
+  });
+}
+
+/* ---------- init ---------- */
+function init() {
+  wire();
+  syncSettingsUI();
+  setMode('photo');
+  refreshGalleryMeta();
+  if ('serviceWorker' in navigator && (location.protocol === 'https:')) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+init();

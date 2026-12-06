@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="ckb" dir="rtl">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"/>
+<title>AI UltraCam — کامێرای زیرەک</title>
+<meta name="description" content="کامێرای وێبی زیرەک بە پڕۆسێسی AI — ئیلهامگیراو لە vivo X300 Ultra"/>
+<meta name="theme-color" content="#05070d"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<link rel="manifest" href="manifest.webmanifest"/>
+<link rel="icon" href="icons/icon-192.png"/>
+<link rel="apple-touch-icon" href="icons/icon-192.png"/>
+<link rel="stylesheet" href="styles.css"/>
+</head>
+<body>
+<div id="app">
+
+  <!-- ======== SPLASH ======== -->
+  <section id="splash">
+    <div class="splash-card">
+      <div class="lens-logo">
+        <svg viewBox="0 0 100 100" width="128" height="128" aria-hidden="true">
+          <defs>
+            <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#8b5cf6"/>
+            </linearGradient>
+          </defs>
+          <circle cx="50" cy="50" r="46" fill="none" stroke="url(#lg)" stroke-width="3.5"/>
+          <circle cx="50" cy="50" r="35" fill="none" stroke="url(#lg)" stroke-width="1.6" opacity=".65"/>
+          <circle cx="50" cy="50" r="21" fill="url(#lg)" opacity=".22"/>
+          <circle cx="50" cy="50" r="21" fill="none" stroke="url(#lg)" stroke-width="3"/>
+          <circle cx="42" cy="42" r="6" fill="#eaf6ff" opacity=".9"/>
+        </svg>
+      </div>
+      <h1>AI <span>UltraCam</span></h1>
+      <p class="tagline">کامێرای زیرەک — پڕۆسێسی AI بۆ وێنەی ساف و ڕوون<br/><small>ئیلهامگیراو لە شێوازی کامێرای vivo X300 Ultra</small></p>
+      <button id="btn-start" class="btn btn-primary big">دەستپێکردنی کامێرا</button>
+      <button id="btn-pick" class="btn btn-ghost">هەڵبژاردنی وێنە و باشکردنی بە AI</button>
+      <p class="hint">مۆڵەتی کامێرا دەوێت — و وێنە بە QR لە ڕێگەی وایفا بێ وایەر بڵاو دەکرێتەوە</p>
+      <div id="cam-error" hidden></div>
+    </div>
+  </section>
+
+  <!-- ======== CAMERA ======== -->
+  <main id="camera" hidden>
+    <div id="viewfinder">
+      <video id="video" autoplay playsinline muted></video>
+      <div id="grid-overlay" hidden></div>
+      <div id="focus-ring" hidden></div>
+      <div id="countdown" hidden>3</div>
+      <div id="zoom-chip" hidden>1.0×</div>
+      <div id="res-chip">—</div>
+      <div id="mode-badge">AI</div>
+    </div>
+
+    <header id="topbar">
+      <button class="tbtn" id="btn-flash" title="فڵاش" hidden>
+        <svg viewBox="0 0 24 24"><path d="M13 2 3 14h8l-1 8 11-13h-8l0-7z" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button class="tbtn" id="btn-grid" title="تۆڕی چوارگۆشە">
+        <svg viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16"/></svg>
+      </button>
+      <button class="tbtn" id="btn-timer" title="کاتژمێر">
+        <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="13" r="8"/><path d="M12 13V8M9 2h6"/></svg>
+        <b id="timer-label" hidden></b>
+      </button>
+      <button class="tbtn" id="btn-settings" title="ڕێکخستن">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="var(--bg)"/><circle cx="15" cy="12" r="2.2" fill="var(--bg)"/><circle cx="8" cy="17" r="2.2" fill="var(--bg)"/></svg>
+      </button>
+    </header>
+
+    <div id="zoom-row">
+      <button class="zpill" data-z="1">1×</button>
+      <button class="zpill" data-z="2">2×</button>
+      <button class="zpill" data-z="3">3×</button>
+    </div>
+
+    <section id="pro-panel" hidden>
+      <div class="pro-row" id="pro-ev">
+        <label>کەلێنی ڕووناکی <b id="ev-val">0.0</b></label>
+        <input type="range" id="ev-range" min="-2" max="2" step="0.1" value="0"/>
+      </div>
+      <div class="pro-row" id="pro-iso">
+        <label>ISO <b id="iso-val">—</b></label>
+        <input type="range" id="iso-range"/>
+      </div>
+      <div class="pro-row" id="pro-wb">
+        <label>تێمپەرەچواری ڕەنگ <b id="wb-val">—</b></label>
+        <input type="range" id="wb-range"/>
+      </div>
+      <div class="pro-row" id="pro-focus">
+        <label>فۆکەس <b id="focus-val">—</b></label>
+        <input type="range" id="focus-range"/>
+      </div>
+      <p class="pro-note" id="pro-note" hidden>ئەم ئامێرە هەندێک دەستی ڕێکخستنی پشتگیری ناکات — تەنها بەشە بەردەستەکان نیشان دەدرێن.</p>
+    </section>
+
+    <nav id="modes">
+      <button class="mode-btn" data-mode="photo">وێنە</button>
+      <button class="mode-btn" data-mode="portrait">پۆرترەیت</button>
+      <button class="mode-btn" data-mode="night">شەو</button>
+      <button class="mode-btn" data-mode="hdr">HDR</button>
+      <button class="mode-btn" data-mode="pro">پرۆ</button>
+    </nav>
+
+    <footer id="shutter-row">
+      <button id="btn-thumb" title="گەلەری">
+        <img id="thumb-img" alt="" hidden/>
+        <svg id="thumb-ph" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9.5" cy="9.5" r="1.8"/><path d="M5 17l4.2-4.6 3.1 3.3 2.4-2.3L20 17"/></svg>
+        <span id="gallery-count" hidden></span>
+      </button>
+      <button id="btn-shutter" aria-label="وەرگرتنی وێنە"><span class="shutter-core"></span></button>
+      <button id="btn-switch" title="گۆڕینی کامێرا">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.5 9a9 9 0 0 1 14.9-3.4L23 10M1 14l4.6 4.4a9 9 0 0 0 14.9-3.4"/></svg>
+      </button>
+    </footer>
+  </main>
+
+  <!-- ======== PROCESSING ======== -->
+  <div id="processing" hidden>
+    <div class="proc-card">
+      <div class="spinner"></div>
+      <p id="proc-text">پرۆسێسی AI…</p>
+      <div class="proc-bar"><div id="proc-fill"></div></div>
+    </div>
+  </div>
+
+  <!-- ======== REVIEW ======== -->
+  <section id="review" hidden>
+    <img id="review-img" alt="وێنە"/>
+    <div class="review-badge">✨ سافکراوە بە AI</div>
+    <div class="review-actions">
+      <button class="btn btn-ghost" id="btn-retake">دووبارە</button>
+      <button class="btn btn-primary" id="btn-save">پاشەکەوتکردن</button>
+      <button class="btn btn-ghost" id="btn-dl-now">داگرتن</button>
+    </div>
+  </section>
+
+  <!-- ======== GALLERY ======== -->
+  <section id="gallery" class="modal" hidden>
+    <header class="modal-head">
+      <h2>وێنەکانم</h2>
+      <button class="tbtn" id="btn-gallery-close"><svg viewBox="0 0 24 24" fill="none"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </header>
+    <div id="gallery-grid"></div>
+    <p id="gallery-empty" hidden>هێشتا وێنەیەک نییە — وێنەیەک وەربگرە!</p>
+  </section>
+
+  <!-- ======== VIEWER ======== -->
+  <section id="viewer" class="modal" hidden>
+    <header class="modal-head">
+      <h2>وێنە</h2>
+      <button class="tbtn" id="btn-viewer-close"><svg viewBox="0 0 24 24" fill="none"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </header>
+    <img id="viewer-img" alt="وێنە"/>
+    <div class="viewer-actions">
+      <button class="btn btn-primary" id="btn-share">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M2 9a15 15 0 0 1 20 0M6 13a9 9 0 0 1 12 0M10 17a4 4 0 0 1 4 0"/><circle cx="12" cy="20" r="1.4" fill="currentColor"/></svg>
+        بڵاوکردنەوە (بێ وایەر)
+      </button>
+      <button class="btn btn-ghost" id="btn-download">داگرتن</button>
+      <button class="btn btn-danger" id="btn-delete">سڕینەوە</button>
+    </div>
+  </section>
+
+  <!-- ======== SHARE (QR) ======== -->
+  <section id="share" class="modal" hidden>
+    <header class="modal-head">
+      <h2>بڵاوکردنەوەی بێ وایەر</h2>
+      <button class="tbtn" id="btn-share-close"><svg viewBox="0 0 24 24" fill="none"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </header>
+    <div class="share-body">
+      <p class="share-note">ئەم کۆدە بە ئامێرێکی تر بسکانە — هەردوو ئامێر لە یەک وایفای بن یان ئینتەرنێت هەبێت، وێنەکە دەکرێتەوە و دادەگیرێت.</p>
+      <div class="qr-wrap"><img id="share-qr" alt="QR"/></div>
+      <div class="share-link"><code id="share-url" dir="ltr"></code></div>
+      <button class="btn btn-ghost" id="btn-copy">کۆپیکردنی لینک</button>
+    </div>
+  </section>
+
+  <!-- ======== SETTINGS ======== -->
+  <section id="settings" class="modal" hidden>
+    <header class="modal-head">
+      <h2>ڕێکخستن</h2>
+      <button class="tbtn" id="btn-settings-close"><svg viewBox="0 0 24 24" fill="none"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
+    </header>
+    <div class="settings-body">
+      <label class="set-row">
+        <span>توندی باشکردنی AI</span>
+        <input type="range" id="set-strength" min="0.3" max="1.5" step="0.05" value="1"/>
+        <b id="strength-val">100%</b>
+      </label>
+      <label class="set-row">
+        <span>ڕەهەندەکان</span>
+        <select id="set-aspect">
+          <option value="full">تەواو (ئۆتۆماتیک)</option>
+          <option value="4:3">4:3</option>
+          <option value="16:9">16:9</option>
+          <option value="1:1">1:1</option>
+        </select>
+      </label>
+      <label class="set-row">
+        <span>کاتژمێری خۆکار</span>
+        <select id="set-timer">
+          <option value="0">ناکوێ</option>
+          <option value="3">3 چرکە</option>
+          <option value="10">10 چرکە</option>
+        </select>
+      </label>
+      <label class="set-row switch-row">
+        <span>تۆڕی چوارگۆشە</span>
+        <input type="checkbox" id="set-grid"/>
+      </label>
+      <label class="set-row switch-row">
+        <span>ئاوێنەی کامێرای پێشەوە</span>
+        <input type="checkbox" id="set-mirror"/>
+      </label>
+      <p class="about">AI UltraCam v1.0 — پڕۆسێسی وێنە بە جاڤاسکریپت: لابردنی دەنگ (دێنۆیز)، هاوسەنگی ڕەنگ، تۆنەکردن، شەفافیت و تین — ئیلهامگیراو لە کامێرای vivo X300 Ultra.</p>
+    </div>
+  </section>
+
+  <div id="toast" hidden></div>
+  <input type="file" id="file-input" accept="image/*" hidden/>
+</div>
+
+<script src="vendor/qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
