@@ -291,6 +291,30 @@ button { font-family: inherit; color: inherit; background: none; border: 0; curs
 }
 @keyframes toastIn { from { opacity: 0; transform: translateX(-50%) translateY(8px); } }
 
+/* filters row */
+#filters {
+  position: absolute; bottom: calc(var(--sa-bottom) + 152px); left: 0; right: 0;
+  display: flex; gap: 6px; justify-content: center; overflow-x: auto;
+  padding: 6px 12px; z-index: 5; scrollbar-width: none;
+}
+#filters::-webkit-scrollbar { display: none; }
+.filter-chip {
+  flex: 0 0 auto; padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 700;
+  color: var(--muted); background: var(--panel); border: 1px solid var(--line);
+  backdrop-filter: blur(8px);
+}
+.filter-chip.active { background: rgba(34, 211, 238, .18); color: var(--acc1); border-color: rgba(34, 211, 238, .5); }
+
+/* peaking / flash overlay / histogram */
+#peaking { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+#flash-overlay { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; z-index: 6; transition: opacity .14s ease; }
+#flash-overlay.on { opacity: .75; }
+#histo { width: 100%; height: 56px; background: rgba(0,0,0,.35); border: 1px solid var(--line); border-radius: 10px; }
+.pro-row.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pro-row.switch-row span { font-size: 13px; color: var(--muted); }
+.pro-row.switch-row input[type="checkbox"] { width: 20px; height: 20px; accent-color: #22d3ee; }
+#peaking-hint { color: var(--acc1); font-size: 10px; letter-spacing: 1px; }
+
 /* desktop niceties */
 @media (min-width: 700px) {
   #modes { padding-bottom: 8px; }

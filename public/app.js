@@ -26,6 +26,8 @@ const els = {
   btnThumb: $('#btn-thumb'), thumbImg: $('#thumb-img'), thumbPh: $('#thumb-ph'), galleryCount: $('#gallery-count'),
   btnShutter: $('#btn-shutter'), btnSwitch: $('#btn-switch'),
   processing: $('#processing'), procText: $('#proc-text'), procFill: $('#proc-fill'),
+  peaking: $('#peaking'), histo: $('#histo'), flashOverlay: $('#flash-overlay'), filtersRow: $('#filters'),
+  setPeakingBox: $('#set-peaking'),
   review: $('#review'), reviewImg: $('#review-img'),
   btnRetake: $('#btn-retake'), btnSave: $('#btn-save'), btnDlNow: $('#btn-dl-now'),
   gallery: $('#gallery'), galleryGrid: $('#gallery-grid'), galleryEmpty: $('#gallery-empty'),
@@ -49,18 +51,31 @@ const S = {
   aspect: store.get('aspect', 'full'),
   mirrorFront: store.get('mirrorFront', true),
   strength: store.get('strength', 1),
+  filter: store.get('filter', 'none'),
+  peaking: store.get('peaking', true),
   torch: false,
   capturing: false,
 };
 
-/* AI presets (0..1 per stage, scaled by strength) */
+/* AI presets v2 (scaled by strength) */
 const PRESETS = {
-  photo:    { denoise: .25, wb: .7, tone: .45, vibrance: .4,  clarity: .35, sharpen: .55, skin: 0   },
-  portrait: { denoise: .3,  wb: .7, tone: .4,  vibrance: .35, clarity: .2,  sharpen: .45, skin: .55 },
-  night:    { denoise: .55, wb: .8, tone: .75, vibrance: .45, clarity: .3,  sharpen: .4,  skin: 0   },
-  hdr:      { denoise: .3,  wb: .7, tone: .55, vibrance: .45, clarity: .45, sharpen: .55, skin: 0   },
-  pick:     { denoise: .3,  wb: .8, tone: .5,  vibrance: .4,  clarity: .35, sharpen: .55, skin: 0   },
+  photo:    { denoise: .35, wb: .8,  tone: .5,  vibrance: .5,  detail: .6,  bloom: 0,   grain: 0,   skin: 0   },
+  portrait: { denoise: .4,  wb: .8,  tone: .45, vibrance: .45, detail: .45, bloom: 0,   grain: 0,   skin: .65 },
+  night:    { denoise: .75, wb: .85, tone: .85, vibrance: .5,  detail: .5,  bloom: .45, grain: .15, skin: 0   },
+  hdr:      { denoise: .35, wb: .8,  tone: .6,  vibrance: .5,  detail: .55, bloom: 0,   grain: 0,   skin: 0   },
+  pick:     { denoise: .4,  wb: .85, tone: .55, vibrance: .5,  detail: .6,  bloom: 0,   grain: 0,   skin: 0   },
 };
+
+/* ZEISS/film-style color filters */
+const FILTERS = [
+  { id: 'none',   name: 'ئۆریجینال', css: '' },
+  { id: 'vivid',  name: 'ڤیڤید',     css: 'saturate(1.3) contrast(1.06)' },
+  { id: 'zeiss',  name: 'زایس',      css: 'saturate(1.15) hue-rotate(-6deg)' },
+  { id: 'warm',   name: 'گەرم',      css: 'saturate(1.12) sepia(.14)' },
+  { id: 'film',   name: 'فیلمی',     css: 'contrast(.95) sepia(.2) brightness(1.05)' },
+  { id: 'bw',     name: 'ڕەش‌وسپی',   css: 'grayscale(1) contrast(1.15)' },
+  { id: 'cine',   name: 'سینەمایی',  css: 'saturate(.95) contrast(1.1) hue-rotate(-8deg)' },
+];
 
 let toastTimer = 0;
 function toast(msg, ms) {
@@ -129,7 +144,7 @@ function enhanceInline(imageData, opts) {
 }
 
 function runEnhance(imageData, preset) {
-  return WorkerProc.enhance(imageData, Object.assign({}, preset, { strength: S.strength }));
+  return WorkerProc.enhance(imageData, Object.assign({}, preset, { strength: S.strength, filter: S.filter }));
 }
 
 /* ---------- camera control ---------- */
@@ -194,6 +209,8 @@ async function startCamera() {
   S.zoomM = 1;
   applyZoom();
   setupProPanel();
+  applyLiveFilter();
+  setPeaking(S.mode === 'pro' && S.peaking);
   els.video.onloadedmetadata = () => {
     els.resChip.textContent = els.video.videoWidth + '×' + els.video.videoHeight;
   };
@@ -387,6 +404,42 @@ function stackAverage(frames) {
   return out;
 }
 
+/* Motion-robust temporal fusion (night): weight frames by luminance
+   agreement with the mean — moving objects / shake get down-weighted. */
+function stackRobust(frames) {
+  const w = frames[0].width, h = frames[0].height, n = w * h, N = frames.length;
+  const lums = frames.map((f) => {
+    const d = f.data, L = new Float32Array(n);
+    for (let i = 0, j = 0; i < n; i++, j += 4) L[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+    return L;
+  });
+  const mean = new Float32Array(n), dev = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let k = 0; k < N; k++) s += lums[k][i];
+    mean[i] = s / N;
+  }
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let k = 0; k < N; k++) { const dd = lums[k][i] - mean[i]; s += dd * dd; }
+    dev[i] = Math.sqrt(s / N);
+  }
+  const out = new ImageData(w, h);
+  const od = out.data;
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    const sigma = Math.max(dev[i], 6) * 2.2;
+    let wr = 0, wg = 0, wb = 0, wsum = 0;
+    for (let k = 0; k < N; k++) {
+      const d = frames[k].data;
+      const dd = lums[k][i] - mean[i];
+      const wgt = Math.exp(-(dd * dd) / (2 * sigma * sigma)) + 0.02;
+      wr += wgt * d[j]; wg += wgt * d[j + 1]; wb += wgt * d[j + 2]; wsum += wgt;
+    }
+    od[j] = wr / wsum; od[j + 1] = wg / wsum; od[j + 2] = wb / wsum; od[j + 3] = 255;
+  }
+  return out;
+}
+
 function hdrFuse(frames) {
   const w = frames[0].width, h = frames[0].height;
   const acc = new Float64Array(w * h * 3);
@@ -460,10 +513,22 @@ function portraitComposite(src) {
       const dist2 = nx * nx + ny * ny;
       let m = dist2 <= 1 ? 1 : dist2 <= 2.25 ? 1 - (Math.sqrt(dist2) - 1) / 0.5 : 0;
       const i4 = (y * w + x) * 4;
-      od[i4] = sd[i4] * m + bd[i4] * (1 - m);
-      od[i4 + 1] = sd[i4 + 1] * m + bd[i4 + 1] * (1 - m);
-      od[i4 + 2] = sd[i4 + 2] * m + bd[i4 + 2] * (1 - m);
-      od[i4 + 3] = 255;
+      let r = sd[i4] * m + bd[i4] * (1 - m);
+      let g = sd[i4 + 1] * m + bd[i4 + 1] * (1 - m);
+      let b = sd[i4 + 2] * m + bd[i4 + 2] * (1 - m);
+      // dreamy bokeh highlight bloom in the background
+      const bg = 1 - m;
+      if (bg > 0.15) {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (lum > 170) {
+          const add = (lum - 170) / 85 * bg;
+          r += add * 70; g += add * 62; b += add * 48;
+        }
+        // soft vignette
+        const vig = 1 - Math.min(0.35, dist2 * 0.16);
+        r *= vig; g *= vig; b *= vig;
+      }
+      od[i4] = r; od[i4 + 1] = g; od[i4 + 2] = b; od[i4 + 3] = 255;
     }
   }
   return out;
@@ -485,34 +550,38 @@ async function runTimer(sec) {
 }
 
 async function capturePhoto() {
-  const c = grabFrame(captureScale(6));
-  if (!c) throw new Error('چوارچێوە نەگرێنرا');
-  const img = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height);
-  showProc('سافکردنی وێنە بە AI…');
-  procProg(.35);
-  const out = await runEnhance(img, PRESETS.photo);
+  // vivo-style AI multi-frame: 4 frames fused for cleaner, sharper output
+  const scale = captureScale(3.5);
+  showProc('وەرگرتنی چوارچێوەکان…');
+  const frames = await grabStack(4, scale, 55, (p) => procProg(p * 0.3));
+  if (!frames.length) throw new Error('چوارچێوە نەگرێنرا');
+  setProcText('سافکردنی وێنە بە AI…');
+  procProg(.45);
+  await sleep(20);
+  const fused = frames.length > 1 ? stackAverage(frames) : frames[0];
+  const out = await runEnhance(fused, PRESETS.photo);
   procProg(1);
   return out;
 }
 
 async function captureNight() {
-  const scale = captureScale(2.2);
+  const scale = captureScale(1.8);
   showProc('دۆخی شەو — وەرگرتنی چوارچێوەکان…');
-  const frames = await grabStack(8, scale, 100, (p) => procProg(p * 0.45));
+  const frames = await grabStack(10, scale, 85, (p) => procProg(p * 0.4));
   if (!frames.length) throw new Error('چوارچێوە نەگرێنرا');
-  setProcText('یەکخستنی چوارچێوەکان…');
-  procProg(.5);
-  await sleep(30);
-  const avg = stackAverage(frames);
-  setProcText('AI: کەمکردنەوەی دەنگ و بەهێزکردنی ڕووناکی…');
-  const out = await runEnhance(avg, PRESETS.night);
+  setProcText('یەکخستنی زیرەکی چوارچێوەکان…');
+  procProg(.45);
+  await sleep(20);
+  const fused = frames.length > 1 ? stackRobust(frames) : frames[0];
+  setProcText('AI: کەمکردنەوەی دەنگ، ڕووناککردنەوە و بلوم…');
+  const out = await runEnhance(fused, PRESETS.night);
   procProg(1);
   return out;
 }
 
 async function captureHDR() {
   showProc('HDR — سێ وێنە بە ڕووناکی جیاواز…');
-  const scale = captureScale(4);
+  const scale = captureScale(3);
   const frames = await grabHDRFrames(scale);
   if (frames.length < 2) throw new Error('چوارچێوە پێویست نەبوو');
   setProcText('HDR — یەکخستنی وێنەکان…');
@@ -526,12 +595,12 @@ async function captureHDR() {
 }
 
 async function capturePortrait() {
-  const c = grabFrame(captureScale(6));
+  const c = grabFrame(captureScale(3.5));
   if (!c) throw new Error('چوارچێوە نەگرێنرا');
   showProc('پۆرترەیت — جیاکردنەوەی بابەت و بوکه…');
   const img = portraitComposite(c);
   procProg(.5);
-  setProcText('پرۆسێسی AI…');
+  setProcText('AI: نەرمکردنی پێست و ڕەنگی زایس…');
   const out = await runEnhance(img, PRESETS.portrait);
   procProg(1);
   return out;
@@ -541,7 +610,9 @@ async function capture() {
   if (S.capturing || !S.stream) return;
   if (!els.video.videoWidth) { toast('کامێرا ئامادە نییە — چەند چرکەیەک چاوەڕێ بکە'); return; }
   S.capturing = true;
+  buzz(18);
   shutterFlash();
+  flashOverlay();
   try {
     if (S.timer > 0) await runTimer(S.timer);
     let out;
@@ -877,14 +948,120 @@ const MODE_HINTS = {
   hdr: 'سێ وێنە بە ڕووناکی جیاواز یەکدەخرێن',
   pro: 'دەستکاری دەستی: EV، ISO، ڕەنگ، فۆکەس',
 };
-const MODE_BADGE = { photo: 'AI', portrait: 'بوکه', night: 'NIGHT', hdr: 'HDR', pro: 'PRO' };
+const MODE_BADGE = { photo: 'AI', portrait: 'زایس', night: 'NIGHT', hdr: 'HDR', pro: 'PRO' };
+const MODE_CSS = {
+  photo: '', portrait: 'saturate(1.05)', night: 'brightness(1.14) contrast(1.05) saturate(1.1)', hdr: 'contrast(1.08)', pro: '',
+};
 
 function setMode(m) {
   S.mode = m;
   document.querySelectorAll('.mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
   els.modeBadge.textContent = MODE_BADGE[m] || 'AI';
   els.proPanel.hidden = m !== 'pro';
+  setPeaking(m === 'pro' && S.peaking);
+  applyLiveFilter();
   if (MODE_HINTS[m]) toast(MODE_HINTS[m]);
+}
+
+/* ---------- live viewfinder look (mode + filter) ---------- */
+function applyLiveFilter() {
+  if (!els.video) return;
+  const f = FILTERS.find((x) => x.id === S.filter) || FILTERS[0];
+  const parts = [];
+  if (MODE_CSS[S.mode]) parts.push(MODE_CSS[S.mode]);
+  if (f.css) parts.push(f.css);
+  els.video.style.filter = parts.join(' ');
+}
+
+function setFilter(id) {
+  S.filter = id;
+  store.set('filter', id);
+  document.querySelectorAll('.filter-chip').forEach((c) => c.classList.toggle('active', c.dataset.filter === id));
+  applyLiveFilter();
+}
+
+/* ---------- focus peaking + histogram (Pro) ---------- */
+let peakingTimer = 0, histoTimer = 0;
+function setPeaking(on) {
+  clearInterval(peakingTimer); peakingTimer = 0;
+  clearInterval(histoTimer); histoTimer = 0;
+  if (!on || !S.stream) {
+    if (els.peaking) els.peaking.hidden = true;
+    return;
+  }
+  if (els.peaking) els.peaking.hidden = false;
+  peakingTimer = setInterval(drawPeaking, 260);
+  histoTimer = setInterval(drawHistogram, 480);
+}
+
+function drawPeaking() {
+  if (!els.video.videoWidth) return;
+  const W = 160, H = Math.max(2, Math.round(160 * els.video.videoHeight / els.video.videoWidth));
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(els.video, 0, 0, W, H);
+  const img = ctx.getImageData(0, 0, W, H);
+  const d = img.data;
+  const pc = els.peaking;
+  const rw = pc.width || els.viewfinder.clientWidth, rh = pc.height || els.viewfinder.clientHeight;
+  if (pc.width !== rw || pc.height !== rh) { pc.width = rw; pc.height = rh; }
+  const pctx = pc.getContext('2d');
+  pctx.clearRect(0, 0, rw, rh);
+  pctx.fillStyle = 'rgba(64,255,220,0.85)';
+  const sx = rw / W, sy = rh / H;
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const i = (y * W + x) * 4;
+      const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (l < 40 || l > 235) continue;
+      const iR = i + 4, iD = i + W * 4;
+      const gx = (0.299 * d[iR] + 0.587 * d[iR + 1] + 0.114 * d[iR + 2]) - l;
+      const gy = (0.299 * d[iD] + 0.587 * d[iD + 1] + 0.114 * d[iD + 2]) - l;
+      if (gx * gx + gy * gy > 420) pctx.fillRect(x * sx, y * sy, Math.max(1.4, sx * 0.8), Math.max(1.4, sy * 0.8));
+    }
+  }
+}
+
+function drawHistogram() {
+  if (!els.video.videoWidth || !els.histo) return;
+  const W = 96, H = 54;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(els.video, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const rh = new Uint32Array(256), gh = new Uint32Array(256), bh = new Uint32Array(256);
+  for (let j = 0; j < d.length; j += 4) { rh[d[j]]++; gh[d[j + 1]]++; bh[d[j + 2]]++; }
+  let max = 1;
+  for (let i = 0; i < 256; i++) { max = Math.max(max, rh[i], gh[i], bh[i]); }
+  const hc = els.histo.getContext('2d');
+  const hw = els.histo.width, hh = els.histo.height;
+  hc.clearRect(0, 0, hw, hh);
+  hc.globalCompositeOperation = 'lighter';
+  const draw = (arr, color) => {
+    hc.fillStyle = color;
+    hc.beginPath();
+    hc.moveTo(0, hh);
+    for (let i = 0; i < 256; i++) {
+      hc.lineTo(i / 255 * hw, hh - Math.min(1, arr[i] / max) * (hh - 2));
+    }
+    hc.lineTo(hw, hh);
+    hc.fill();
+  };
+  draw(rh, 'rgba(255,90,90,0.55)');
+  draw(gh, 'rgba(90,255,120,0.55)');
+  draw(bh, 'rgba(90,140,255,0.55)');
+  hc.globalCompositeOperation = 'source-over';
+}
+
+/* ---------- haptics + shutter flash ---------- */
+function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
+function flashOverlay() {
+  const f = els.flashOverlay;
+  if (!f) return;
+  f.classList.add('on');
+  setTimeout(() => f.classList.remove('on'), 140);
 }
 
 /* ---------- event wiring ---------- */
@@ -911,9 +1088,21 @@ function wire() {
 
   els.btnShutter.onclick = capture;
   els.btnSwitch.onclick = switchCamera;
+  if (els.setPeakingBox) {
+    els.setPeakingBox.checked = S.peaking;
+    els.setPeakingBox.onchange = () => {
+      S.peaking = els.setPeakingBox.checked;
+      store.set('peaking', S.peaking);
+      setPeaking(S.mode === 'pro' && S.peaking);
+    };
+  }
 
   document.querySelectorAll('.mode-btn').forEach((b) => {
-    b.onclick = () => setMode(b.dataset.mode);
+    b.onclick = () => { setMode(b.dataset.mode); buzz(10); };
+  });
+
+  document.querySelectorAll('.filter-chip').forEach((c) => {
+    c.onclick = () => { setFilter(c.dataset.filter); buzz(8); };
   });
 
   document.querySelectorAll('.zpill').forEach((p) => {
@@ -1020,6 +1209,8 @@ function init() {
   wire();
   syncSettingsUI();
   setMode('photo');
+  buildFilterChips();
+  setFilter(S.filter);
   refreshGalleryMeta();
   try {
     if (window.self !== window.top) {
@@ -1029,6 +1220,18 @@ function init() {
   } catch (e) {}
   if ('serviceWorker' in navigator && (location.protocol === 'https:')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+function buildFilterChips() {
+  if (!els.filtersRow) return;
+  els.filtersRow.innerHTML = '';
+  for (const f of FILTERS) {
+    const b = document.createElement('button');
+    b.className = 'filter-chip';
+    b.dataset.filter = f.id;
+    b.textContent = f.name;
+    els.filtersRow.appendChild(b);
   }
 }
 init();

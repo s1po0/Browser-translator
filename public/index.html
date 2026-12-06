@@ -47,7 +47,9 @@
   <main id="camera" hidden>
     <div id="viewfinder">
       <video id="video" autoplay playsinline muted></video>
+      <canvas id="peaking" hidden></canvas>
       <div id="grid-overlay" hidden></div>
+      <div id="flash-overlay"></div>
       <div id="focus-ring" hidden></div>
       <div id="countdown" hidden>3</div>
       <div id="zoom-chip" hidden>1.0×</div>
@@ -94,8 +96,18 @@
         <label>فۆکەس <b id="focus-val">—</b></label>
         <input type="range" id="focus-range"/>
       </div>
+      <div class="pro-row switch-row" id="pro-peaking-row">
+        <span>فۆکەس پیکینگ (لێواری تین) <b id="peaking-hint">PEAKING</b></span>
+        <input type="checkbox" id="set-peaking" checked/>
+      </div>
+      <div class="pro-row" id="pro-histo-row">
+        <label>هایستۆگرام ڕەنگەکان</label>
+        <canvas id="histo" width="140" height="56"></canvas>
+      </div>
       <p class="pro-note" id="pro-note" hidden>ئەم ئامێرە هەندێک دەستی ڕێکخستنی پشتگیری ناکات — تەنها بەشە بەردەستەکان نیشان دەدرێن.</p>
     </section>
+
+    <nav id="filters"></nav>
 
     <nav id="modes">
       <button class="mode-btn" data-mode="photo">وێنە</button>
