@@ -1,7 +1,7 @@
 /* AI UltraCam service worker — network-first, cache fallback */
 'use strict';
 
-const CACHE = 'xucam-v3';
+const CACHE = 'xucam-v4';
 const ASSETS = [
   './',
   './index.html',

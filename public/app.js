@@ -77,6 +77,15 @@ const FILTERS = [
   { id: 'cine',   name: 'سینەمایی',  css: 'saturate(.95) contrast(1.1) hue-rotate(-8deg)' },
 ];
 
+/* ZEISS portrait lens styles (vivo-style) */
+const PORTRAIT_STYLES = [
+  { id: 'sonnar',   name: 'سۆنار',    css: '' },
+  { id: 'biotar',   name: 'بایۆتار',  css: 'saturate(1.06) contrast(1.03)' },
+  { id: 'distagon', name: 'دیستاگۆن', css: 'saturate(.94)' },
+  { id: 'cine',     name: 'سینە فلەیر', css: 'contrast(1.06) saturate(1.02)' },
+  { id: 'film',     name: 'فیلم',     css: 'sepia(.12)' },
+];
+
 let toastTimer = 0;
 function toast(msg, ms) {
   els.toast.textContent = msg;
@@ -486,26 +495,82 @@ async function grabHDRFrames(scale) {
 }
 
 /* ---------- portrait composite ---------- */
-function portraitComposite(src) {
+function portraitComposite(src, style) {
   const w = src.width, h = src.height;
   const sharp = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h);
-  const b = document.createElement('canvas');
-  b.width = w; b.height = h;
-  const bctx = b.getContext('2d', { willReadFrequently: true });
+  const st = PORTRAIT_STYLES.find((s) => s.id === style) || PORTRAIT_STYLES[0];
+  const blurPx = Math.max(8, Math.round(Math.min(w, h) / 55));
+  const bgc = document.createElement('canvas');
+  bgc.width = w; bgc.height = h;
+  const bx = bgc.getContext('2d', { willReadFrequently: true });
   let blurSupported = false;
   try {
-    const blurPx = Math.max(8, Math.round(Math.min(w, h) / 55));
-    bctx.filter = 'blur(' + blurPx + 'px) saturate(1.05) brightness(0.97)';
-    blurSupported = typeof bctx.filter === 'string' && bctx.filter !== 'none';
+    bx.filter = 'blur(' + blurPx + 'px)';
+    blurSupported = typeof bx.filter === 'string' && bx.filter !== 'none';
   } catch (e) { blurSupported = false; }
   if (!blurSupported) return sharp;
-  bctx.drawImage(src, 0, 0);
-  let blurred;
-  try { blurred = bctx.getImageData(0, 0, w, h); } catch (e) { return sharp; }
-  const bd = blurred.data, sd = sharp.data;
+
+  const cx = w * 0.5, cy = h * 0.44;
+
+  if (st.id === 'biotar') {
+    /* ZEISS Biotar look: swirl bokeh — stacked rotated blurred passes */
+    for (let i = -5; i <= 5; i++) {
+      bx.save();
+      bx.translate(cx, cy);
+      bx.rotate(i * 0.045);
+      bx.translate(-cx, -cy);
+      bx.globalAlpha = 0.17;
+      bx.filter = 'blur(' + Math.round(blurPx * (0.7 + Math.abs(i) * 0.16)) + 'px) saturate(1.1)';
+      bx.drawImage(src, 0, 0);
+      bx.restore();
+    }
+    bx.filter = 'none';
+    bx.globalAlpha = 1;
+    bx.fillStyle = 'rgba(255,185,120,0.07)';
+    bx.fillRect(0, 0, w, h);
+  } else if (st.id === 'cine') {
+    /* anamorphic horizontal streak flare */
+    const sc = document.createElement('canvas');
+    sc.width = w; sc.height = h;
+    const sx2 = sc.getContext('2d');
+    sx2.filter = 'blur(' + Math.round(blurPx * 2.2) + 'px) brightness(1.45)';
+    sx2.setTransform(1, 0, 0, 0.14, 0, h * 0.43);
+    sx2.drawImage(src, 0, 0);
+    sx2.setTransform(1, 0, 0, 1, 0, 0);
+    sx2.filter = 'none';
+    bx.filter = 'blur(' + Math.round(blurPx * 1.4) + 'px) brightness(0.96)';
+    bx.drawImage(src, 0, 0);
+    bx.filter = 'none';
+    bx.globalCompositeOperation = 'screen';
+    bx.globalAlpha = 0.55;
+    bx.drawImage(sc, 0, 0);
+    bx.globalAlpha = 0.2;
+    bx.fillStyle = 'rgb(40,110,255)';
+    bx.fillRect(0, 0, w, h);
+    bx.globalAlpha = 1;
+    bx.globalCompositeOperation = 'source-over';
+  } else if (st.id === 'distagon') {
+    bx.filter = 'blur(' + Math.round(blurPx * 2.4) + 'px) saturate(0.82) brightness(0.98)';
+    bx.drawImage(src, 0, 0);
+    bx.filter = 'none';
+  } else if (st.id === 'film') {
+    bx.filter = 'blur(' + Math.round(blurPx * 1.3) + 'px) sepia(0.22) saturate(0.95) brightness(1.03)';
+    bx.drawImage(src, 0, 0);
+    bx.filter = 'none';
+  } else { /* sonnar — smooth creamy bokeh */
+    bx.filter = 'blur(' + Math.round(blurPx * 1.8) + 'px) saturate(1.06) brightness(0.97)';
+    bx.drawImage(src, 0, 0);
+    bx.filter = 'none';
+  }
+
+  let bd;
+  try { bd = bx.getImageData(0, 0, w, h).data; } catch (e) { return sharp; }
+  const sd = sharp.data;
   const out = new ImageData(w, h);
   const od = out.data;
-  const cx = w * 0.5, cy = h * 0.44, rx = w * 0.30, ry = h * 0.38;
+  const rx = w * 0.30, ry = h * 0.38;
+  const bloomK = st.bloom != null ? st.bloom : 0.7;
+  const vigK = st.vig != null ? st.vig : 0.25;
   for (let y = 0; y < h; y++) {
     const ny = (y - cy) / ry;
     for (let x = 0; x < w; x++) {
@@ -513,22 +578,20 @@ function portraitComposite(src) {
       const dist2 = nx * nx + ny * ny;
       let m = dist2 <= 1 ? 1 : dist2 <= 2.25 ? 1 - (Math.sqrt(dist2) - 1) / 0.5 : 0;
       const i4 = (y * w + x) * 4;
-      let r = sd[i4] * m + bd[i4] * (1 - m);
-      let g = sd[i4 + 1] * m + bd[i4 + 1] * (1 - m);
-      let b = sd[i4 + 2] * m + bd[i4 + 2] * (1 - m);
-      // dreamy bokeh highlight bloom in the background
+      let rr = sd[i4] * m + bd[i4] * (1 - m);
+      let gg = sd[i4 + 1] * m + bd[i4 + 1] * (1 - m);
+      let bb = sd[i4 + 2] * m + bd[i4 + 2] * (1 - m);
       const bg = 1 - m;
-      if (bg > 0.15) {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (lum > 170) {
-          const add = (lum - 170) / 85 * bg;
-          r += add * 70; g += add * 62; b += add * 48;
+      if (bg > 0.12) {
+        const lum = 0.299 * rr + 0.587 * gg + 0.114 * bb;
+        if (lum > 165) {
+          const add = (lum - 165) / 90 * bg * bloomK;
+          rr += add * 80; gg += add * 70; bb += add * 55;
         }
-        // soft vignette
-        const vig = 1 - Math.min(0.35, dist2 * 0.16);
-        r *= vig; g *= vig; b *= vig;
+        const vig = 1 - Math.min(0.4, dist2 * 0.18 * (1 + vigK));
+        rr *= vig; gg *= vig; bb *= vig;
       }
-      od[i4] = r; od[i4 + 1] = g; od[i4 + 2] = b; od[i4 + 3] = 255;
+      od[i4] = rr; od[i4 + 1] = gg; od[i4 + 2] = bb; od[i4 + 3] = 255;
     }
   }
   return out;
@@ -597,8 +660,8 @@ async function captureHDR() {
 async function capturePortrait() {
   const c = grabFrame(captureScale(3.5));
   if (!c) throw new Error('چوارچێوە نەگرێنرا');
-  showProc('پۆرترەیت — جیاکردنەوەی بابەت و بوکه…');
-  const img = portraitComposite(c);
+  showProc('پۆرترەیت — ستایلی ' + (PORTRAIT_STYLES.find((s)=>s.id===S.style)||{}).name + '…');
+  const img = portraitComposite(c, S.style);
   procProg(.5);
   setProcText('AI: نەرمکردنی پێست و ڕەنگی زایس…');
   const out = await runEnhance(img, PRESETS.portrait);
@@ -959,6 +1022,7 @@ function setMode(m) {
   els.modeBadge.textContent = MODE_BADGE[m] || 'AI';
   els.proPanel.hidden = m !== 'pro';
   setPeaking(m === 'pro' && S.peaking);
+  buildFilterChips();
   applyLiveFilter();
   if (MODE_HINTS[m]) toast(MODE_HINTS[m]);
 }
@@ -969,7 +1033,12 @@ function applyLiveFilter() {
   const f = FILTERS.find((x) => x.id === S.filter) || FILTERS[0];
   const parts = [];
   if (MODE_CSS[S.mode]) parts.push(MODE_CSS[S.mode]);
-  if (f.css) parts.push(f.css);
+  if (S.mode === 'portrait') {
+    const st = PORTRAIT_STYLES.find((x) => x.id === S.style);
+    if (st && st.css) parts.push(st.css);
+  } else if (f.css) {
+    parts.push(f.css);
+  }
   els.video.style.filter = parts.join(' ');
 }
 
@@ -1102,7 +1171,11 @@ function wire() {
   });
 
   document.querySelectorAll('.filter-chip').forEach((c) => {
-    c.onclick = () => { setFilter(c.dataset.filter); buzz(8); };
+    c.onclick = () => {
+      if (c.dataset.style) setStyle(c.dataset.style);
+      else setFilter(c.dataset.filter);
+      buzz(8);
+    };
   });
 
   document.querySelectorAll('.zpill').forEach((p) => {
@@ -1226,12 +1299,26 @@ function init() {
 function buildFilterChips() {
   if (!els.filtersRow) return;
   els.filtersRow.innerHTML = '';
-  for (const f of FILTERS) {
+  const list = S.mode === 'portrait' ? PORTRAIT_STYLES : FILTERS;
+  for (const f of list) {
     const b = document.createElement('button');
     b.className = 'filter-chip';
-    b.dataset.filter = f.id;
+    if (S.mode === 'portrait') b.dataset.style = f.id;
+    else b.dataset.filter = f.id;
     b.textContent = f.name;
     els.filtersRow.appendChild(b);
   }
+  // mark active
+  const activeId = S.mode === 'portrait' ? S.style : S.filter;
+  document.querySelectorAll('.filter-chip').forEach((c) => {
+    c.classList.toggle('active', (c.dataset.style || c.dataset.filter) === activeId);
+  });
+}
+
+function setStyle(id) {
+  S.style = id;
+  store.set('style', id);
+  const st = PORTRAIT_STYLES.find((s) => s.id === id);
+  if (st) toast('ستایلی ' + st.name + ' — وێنەیەک وەربگرە');
 }
 init();

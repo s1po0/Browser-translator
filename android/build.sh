@@ -31,7 +31,7 @@ javac -encoding UTF-8 -source 1.8 -target 1.8 -bootclasspath "$AJAR" \
   --manifest "$WORK/AndroidManifest.xml" \
   -A "$WORK/assets" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 3 --version-name "1.2" \
+  --version-code 4 --version-name "1.3" \
   --auto-add-overlay \
   "$WORK/res.zip"
 
