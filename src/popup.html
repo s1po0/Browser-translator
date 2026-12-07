@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kurdish Translator</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <img src="../icons/icon32.png" alt="" width="22" height="22" />
+      <h1>Kurdish Translator</h1>
+      <span class="auto-tag" id="status">Alt+T</span>
+    </header>
+
+    <main>
+      <div class="lang-row">
+        <select id="source" aria-label="Source language">
+          <option value="auto">Detect language</option>
+        </select>
+        <button id="swap" class="ghost" type="button" title="Swap languages">⇄</button>
+        <select id="target" aria-label="Target language"></select>
+      </div>
+
+      <textarea
+        id="input"
+        rows="5"
+        placeholder="Type or paste text… (Ctrl+Enter to translate)"
+        spellcheck="false"
+      ></textarea>
+
+      <div class="actions">
+        <button id="translate" class="primary" type="button">Translate</button>
+        <button id="clear" class="ghost" type="button">Clear</button>
+        <span class="spacer"></span>
+        <span id="engine" class="hint"></span>
+      </div>
+
+      <section id="output" class="output" hidden>
+        <div class="output-head">
+          <span id="output-lang" class="badge"></span>
+          <span class="spacer"></span>
+          <button id="copy" class="ghost small" type="button">Copy</button>
+        </div>
+        <p id="result" class="result"></p>
+        <p id="meta" class="hint"></p>
+      </section>
+
+      <p id="error" class="error" hidden></p>
+    </main>
+
+    <footer>
+      <span>Select text on any page → <strong>🌐</strong> or right-click → Translate</span>
+    </footer>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "kurdish-translator-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Chrome/Edge (Manifest V3) extension that translates web page text into Kurdish.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "jsdom": "^31.0.1"
+  }
+}
